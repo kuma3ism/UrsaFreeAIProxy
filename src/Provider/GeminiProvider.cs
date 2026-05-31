@@ -256,6 +256,7 @@ public class GeminiResponse
 public class GeminiContent
 {
     public GeminiContentBody? Content { get; set; }
+    public string? FinishReason { get; set; }
 }
 
 public class GeminiContentBody

@@ -145,6 +145,15 @@ public class ContinueIntegrationServer
         }
     }
 
+    /// <summary>Gemini の finishReason を OpenAI の finish_reason にマッピング</summary>
+    private static string MapFinishReason(string? geminiReason) => geminiReason switch
+    {
+        "STOP"       => "stop",
+        "MAX_TOKENS" => "length",
+        "SAFETY"     => "content_filter",
+        _            => "stop"
+    };
+
     private static string Truncate(string? text, int maxLen = 80)
     {
         if (string.IsNullOrEmpty(text)) return "(empty)";
@@ -186,6 +195,7 @@ public class ContinueIntegrationServer
             var part = candidate?.Content?.Parts?.FirstOrDefault();
             var assistantText = part?.Text ?? "No response";
             var tokens = geminiResponse.UsageMetadata?.TotalTokenCount ?? 0;
+            var finishReason = MapFinishReason(candidate?.FinishReason);
 
             _logger.LogInfo($"Proxy ←←← AiModel: [{_provider.GetModel()}] {tokens} tokens");
 
@@ -233,7 +243,7 @@ public class ContinueIntegrationServer
                         {
                             index = 0,
                             delta = new { },
-                            finish_reason = "stop"
+                            finish_reason = finishReason
                         }
                     }
                 }, _jsonOptions);
@@ -258,7 +268,7 @@ public class ContinueIntegrationServer
                         {
                             Index = 0,
                             Message = new OpenAIResponseMessage { Role = "assistant", Content = assistantText },
-                            FinishReason = "stop"
+                            FinishReason = finishReason
                         }
                     },
                     Usage = new OpenAIUsage
