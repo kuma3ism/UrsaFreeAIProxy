@@ -18,13 +18,16 @@ public class AiSettings
     public string Model { get; set; } = "gemini-1.5-flash";
     public int MaxRequestsPerMinute { get; set; } = 5;
 
-    /// <summary>有効なAPIキー一覧を返す。ApiKeysが優先、なければApiKeyを使用。</summary>
+    /// <summary>有効なAPIキー一覧を返す。ApiKeysが優先、なければApiKeyを使用。プレースホルダーは除外。</summary>
     public List<string> GetEffectiveApiKeys()
     {
-        if (ApiKeys != null && ApiKeys.Any(k => !string.IsNullOrWhiteSpace(k)))
-            return ApiKeys.Where(k => !string.IsNullOrWhiteSpace(k)).ToList();
+        static bool IsValidKey(string k) =>
+            !string.IsNullOrWhiteSpace(k) && !k.StartsWith("YOUR_GEMINI_API_KEY");
 
-        if (!string.IsNullOrWhiteSpace(ApiKey))
+        if (ApiKeys != null && ApiKeys.Any(IsValidKey))
+            return ApiKeys.Where(IsValidKey).ToList();
+
+        if (!string.IsNullOrWhiteSpace(ApiKey) && IsValidKey(ApiKey))
             return new List<string> { ApiKey };
 
         return new List<string>();

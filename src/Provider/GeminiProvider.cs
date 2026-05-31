@@ -112,6 +112,8 @@ public class GeminiProvider
         // Try each key in turn; give up if all keys fail. If a key returns 400, remove it from rotation.
         var initialKeyCount = _config.ApiKeys.Count;
         var attempts = 0;
+        var retryRound = 0;
+        const int MaxRetryRounds = 2; // 503全滅時の最大再試行ラウンド数
 
         while (_config.ApiKeys.Count > 0 && attempts < initialKeyCount)
         {
@@ -154,16 +156,35 @@ public class GeminiProvider
                 if ((int)response.StatusCode == 503)
                 {
                     _logger.LogWarning($"[WARN] 503 on {keyLabel} - switching to next key ({attempts}/{initialKeyCount})");
+                    // 503 はGemini全体の過負荷の可能性が高い。全キー503なら少し待って再試行
+                    if (attempts >= initialKeyCount && retryRound < MaxRetryRounds)
+                    {
+                        retryRound++;
+                        _logger.LogInfo($"[WAIT] All keys returned 503 (Gemini overloaded). Waiting 3s... (round {retryRound}/{MaxRetryRounds})");
+                        await Task.Delay(3000, cancellationToken);
+                        attempts = 0;
+                        initialKeyCount = _config.ApiKeys.Count;
+                    }
                     continue;
                 }
 
                 if ((int)response.StatusCode == 400)
                 {
-                    // Treat 400 as a key-specific fatal error: remove this key from rotation
-                    _logger.LogWarning($"[ERROR] 400 on {keyLabel} - removing this key from rotation");
-                    RemoveApiKeyAtIndex(keyIdx);
-                    // adjust initialKeyCount so we don't loop forever
-                    initialKeyCount = Math.Max(0, initialKeyCount - 1);
+                    var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                    _logger.LogWarning($"[ERROR] 400 on {keyLabel} - body: {errorBody}");
+                    // 400 はキー無効の場合もあるが、リクエストの問題の場合もある。
+                    // キー無効を示すエラーコードが含まれる場合のみ削除
+                    if (errorBody.Contains("API_KEY_INVALID") || errorBody.Contains("API key not valid"))
+                    {
+                        _logger.LogWarning($"[ERROR] Invalid key detected on {keyLabel} - removing from rotation");
+                        RemoveApiKeyAtIndex(keyIdx);
+                        initialKeyCount = Math.Max(0, initialKeyCount - 1);
+                    }
+                    else
+                    {
+                        // キーは有効だがリクエストの問題の可能性があるのでキーは履いたまま次のキーへ
+                        _logger.LogWarning($"[WARN] 400 on {keyLabel} but key may be valid - skipping for this request");
+                    }
                     continue;
                 }
 
