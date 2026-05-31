@@ -1,4 +1,7 @@
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
 using UrsaFreeAIProxy.Config;
 using UrsaFreeAIProxy.Logging;
 using UrsaFreeAIProxy.RateLimit;
@@ -8,12 +11,16 @@ namespace UrsaFreeAIProxy.Provider;
 /// <summary>Intermediate model for passing OpenAI messages to the Gemini API</summary>
 public record GeminiChatMessage(string Role, string Content);
 
+/// <summary>A single streamed chunk from Gemini</summary>
+public record GeminiStreamChunk(string? Text, string? FinishReason, int? TotalTokenCount);
+
 public class GeminiProvider
 {
     private readonly GeminiConfig _config;
     private RateLimiter[] _rateLimiters;
     private readonly HttpClient _httpClient;
     private readonly ILogger _logger;
+    private readonly JsonSerializerOptions _parseOptions = new() { PropertyNameCaseInsensitive = true };
     private const string BaseUrl = "https://generativelanguage.googleapis.com/v1beta/models";
 
     // Round-robin counter
@@ -53,14 +60,11 @@ public class GeminiProvider
         }
     }
 
-    /// <summary>Sends a multi-turn conversation</summary>
-    public async Task<GeminiResponse> SendMessagesAsync(
-        IEnumerable<GeminiChatMessage> messages,
-        CancellationToken cancellationToken = default)
+    /// <summary>メッセージリストからGemini APIリクエストオブジェクトを構築する</summary>
+    private object BuildRequest(IEnumerable<GeminiChatMessage> messages)
     {
         var messageList = messages.ToList();
 
-        // Separate system role messages into systemInstruction (per API spec)
         var systemMessages = messageList.Where(m => m.Role == "system").ToList();
         var chatMessages = messageList.Where(m => m.Role != "system").ToList();
 
@@ -72,23 +76,172 @@ public class GeminiProvider
                 parts = new[] { new { text = m.Content } }
             }).ToArray();
 
-        object request;
         if (systemMessages.Any())
         {
             var systemText = string.Join("\n", systemMessages.Select(m => m.Content));
-            request = new
+            return new
             {
                 system_instruction = new { parts = new[] { new { text = systemText } } },
                 contents
             };
         }
-        else
+
+        return new { contents };
+    }
+
+    /// <summary>Sends a multi-turn conversation (non-streaming)</summary>
+    public async Task<GeminiResponse> SendMessagesAsync(
+        IEnumerable<GeminiChatMessage> messages,
+        CancellationToken cancellationToken = default)
+    {
+        var request = BuildRequest(messages);
+        var messageList = messages.ToList();
+        var chatCount = messageList.Count(m => m.Role != "system");
+        var sysCount = messageList.Count(m => m.Role == "system");
+        _logger.LogDebug($"Sending {chatCount} message(s) to [{_config.Model}] (system: {sysCount})");
+        return await SendRequestAsync(request, cancellationToken);
+    }
+
+    /// <summary>Sends a multi-turn conversation (real streaming via streamGenerateContent)</summary>
+    public IAsyncEnumerable<GeminiStreamChunk> SendMessagesStreamAsync(
+        IEnumerable<GeminiChatMessage> messages,
+        CancellationToken cancellationToken = default)
+    {
+        var request = BuildRequest(messages);
+        return StreamChunksAsync(request, cancellationToken);
+    }
+
+    private async IAsyncEnumerable<GeminiStreamChunk> StreamChunksAsync(
+        object request,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var response = await GetStreamingResponseAsync(request, cancellationToken);
+
+        using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var reader = new StreamReader(stream);
+
+        while (!reader.EndOfStream && !cancellationToken.IsCancellationRequested)
         {
-            request = new { contents };
+            var line = await reader.ReadLineAsync() ?? "";
+            if (!line.StartsWith("data: ")) continue;
+
+            var json = line[6..];
+
+            GeminiResponse? chunk;
+            try { chunk = JsonSerializer.Deserialize<GeminiResponse>(json, _parseOptions); }
+            catch { continue; }
+
+            if (chunk == null) continue;
+
+            var candidate = chunk.Candidates?.FirstOrDefault();
+            var text = candidate?.Content?.Parts?.FirstOrDefault()?.Text;
+            var finishReason = candidate?.FinishReason;
+            var tokens = chunk.UsageMetadata?.TotalTokenCount;
+
+            yield return new GeminiStreamChunk(text, finishReason, tokens);
         }
 
-        _logger.LogDebug($"Sending {chatMessages.Count} message(s) to [{_config.Model}] (system: {systemMessages.Count})");
-        return await SendRequestAsync(request, cancellationToken);
+        response.Dispose();
+    }
+
+    /// <summary>streamGenerateContent エンドポイントへの接続を確立して返す（リトライあり）</summary>
+    private async Task<HttpResponseMessage> GetStreamingResponseAsync(
+        object request,
+        CancellationToken cancellationToken)
+    {
+        var initialKeyCount = _config.ApiKeys.Count;
+        var attempts = 0;
+        var retryRound = 0;
+        const int MaxRetryRounds = 2;
+
+        while (_config.ApiKeys.Count > 0 && attempts < initialKeyCount)
+        {
+            attempts++;
+            var (apiKey, keyIdx) = GetNextApiKey();
+            if (keyIdx >= _rateLimiters.Length) continue;
+
+            var rateLimiter = _rateLimiters[keyIdx];
+            var keyLabel = $"key[{keyIdx}]({MaskKey(apiKey)})";
+            var url = $"{BaseUrl}/{_config.Model}:streamGenerateContent?alt=sse&key={apiKey}";
+
+            if (rateLimiter.GetRequestsInLastMinute() >= _config.MaxRequestsPerMinute)
+                _logger.LogInfo($"[WAIT] Rate limit reached for {keyLabel}. Waiting for slot...");
+
+            await rateLimiter.WaitForSlotAsync(cancellationToken);
+
+            var reqNum = rateLimiter.GetRequestsInLastMinute();
+            _logger.LogInfo($"Proxy →→→ AiModel: [stream] [{_config.Model}] [{reqNum}/{_config.MaxRequestsPerMinute} req/min] via {keyLabel}");
+
+            var content = new StringContent(JsonSerializer.Serialize(request), Encoding.UTF8, "application/json");
+            var httpRequest = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+
+            HttpResponseMessage response;
+            try
+            {
+                // ResponseHeadersRead でヘッダー受信後すぐに返す（ストリーミングに必須）
+                response = await _httpClient.SendAsync(
+                    httpRequest,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning($"[WARN] Connection error on {keyLabel} - switching to next key ({attempts}/{initialKeyCount})", ex);
+                continue;
+            }
+
+            if ((int)response.StatusCode == 429)
+            {
+                _logger.LogInfo($"[WARN] 429 on {keyLabel} - switching to next key ({attempts}/{initialKeyCount})");
+                response.Dispose();
+                continue;
+            }
+
+            if ((int)response.StatusCode == 503)
+            {
+                _logger.LogWarning($"[WARN] 503 on {keyLabel} - switching to next key ({attempts}/{initialKeyCount})");
+                response.Dispose();
+                if (attempts >= initialKeyCount && retryRound < MaxRetryRounds)
+                {
+                    retryRound++;
+                    _logger.LogInfo($"[WAIT] All keys returned 503 (Gemini overloaded). Waiting 3s... (round {retryRound}/{MaxRetryRounds})");
+                    await Task.Delay(3000, cancellationToken);
+                    attempts = 0;
+                    initialKeyCount = _config.ApiKeys.Count;
+                }
+                continue;
+            }
+
+            if ((int)response.StatusCode == 400)
+            {
+                var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                _logger.LogWarning($"[ERROR] 400 on {keyLabel} - body: {errorBody}");
+                response.Dispose();
+                if (errorBody.Contains("API_KEY_INVALID") || errorBody.Contains("API key not valid"))
+                {
+                    _logger.LogWarning($"[ERROR] Invalid key detected on {keyLabel} - removing from rotation");
+                    RemoveApiKeyAtIndex(keyIdx);
+                    initialKeyCount = Math.Max(0, initialKeyCount - 1);
+                }
+                else
+                {
+                    _logger.LogWarning($"[WARN] 400 on {keyLabel} but key may be valid - skipping for this request");
+                }
+                continue;
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning($"[WARN] {(int)response.StatusCode} on {keyLabel} - switching to next key ({attempts}/{initialKeyCount})");
+                response.Dispose();
+                continue;
+            }
+
+            return response;
+        }
+
+        _logger.LogError("All API keys exhausted or removed. Please add more keys or wait.", null);
+        throw new InvalidOperationException("All API keys are unavailable. Please try again later.");
     }
 
     /// <summary>Sends a single message (for /chat endpoint backward compatibility)</summary>
@@ -196,29 +349,15 @@ public class GeminiProvider
             }
             catch (OperationCanceledException ex) when (ex.InnerException is TimeoutException or IOException)
             {
-                // Handle timeout or connection errors - try next key
                 _logger.LogWarning($"[WARN] Timeout/connection error on {keyLabel} ({ex.GetType().Name}) - switching to next key ({attempts}/{initialKeyCount})", ex);
-                if (attempts < initialKeyCount)
-                {
-                    continue;
-                }
-                else
-                {
-                    throw new InvalidOperationException($"All API keys failed due to timeout/connection errors", ex);
-                }
+                if (attempts < initialKeyCount) continue;
+                throw new InvalidOperationException($"All API keys failed due to timeout/connection errors", ex);
             }
             catch (HttpRequestException ex) when (ex.InnerException is TimeoutException or IOException)
             {
-                // Handle timeout wrapped in HttpRequestException - try next key
                 _logger.LogWarning($"[WARN] Timeout/connection error on {keyLabel} (HttpRequestException) - switching to next key ({attempts}/{initialKeyCount})", ex);
-                if (attempts < initialKeyCount)
-                {
-                    continue;
-                }
-                else
-                {
-                    throw new InvalidOperationException($"All API keys failed due to timeout/connection errors", ex);
-                }
+                if (attempts < initialKeyCount) continue;
+                throw new InvalidOperationException($"All API keys failed due to timeout/connection errors", ex);
             }
             catch (InvalidOperationException)
             {
@@ -254,7 +393,6 @@ public class GeminiProvider
 
             _rateLimiters = newLimiters.ToArray();
 
-            // Ensure _keyIndex stays within bounds
             if (_config.ApiKeys.Count > 0)
                 _keyIndex = _keyIndex % _config.ApiKeys.Count;
             else
